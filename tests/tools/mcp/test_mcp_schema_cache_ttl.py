@@ -33,6 +33,16 @@ def test_entry_past_ttl_is_a_miss(monkeypatch):
     assert sc.get_cached_entry("srv", "fp") is None
 
 
+def test_zero_ttl_never_expires(monkeypatch):
+    # The MCP SDK's ListToolsResult defaults ttl_ms to 0, so a zero on disk means
+    # "no cache hint", not "expired instantly" — reading it as expired silently
+    # disabled every lazy: true server.
+    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=0)
+    real_time = time.time
+    monkeypatch.setattr(sc.time, "time", lambda: real_time() + 1_000_000.0)
+    assert sc.get_cached_entry("srv", "fp") is not None
+
+
 def test_ttl_rewrite_advances_written_at():
     sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=60_000)
     first = sc.get_cached_entry("srv", "fp")["written_at"]

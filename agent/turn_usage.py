@@ -253,6 +253,12 @@ def record_response_usage(
     with session_totals_lock(agent):  # a keep-alive reply landing now adds to these too
         add_session_usage(agent, canonical_usage, prompt_tokens=prompt_tokens,
                           completion_tokens=completion_tokens, total_tokens=total_tokens)
+    # Cost-aware provider arbitration: feed the measured input/cached/output mix to the
+    # rolling stats store (agent/provider_cost_arbiter.py). Guarded — telemetry must
+    # never break a turn.
+    with suppress(Exception):
+        from agent.provider_cost_arbiter import observe_response_usage
+        observe_response_usage(agent, usage_dict)
     # Rolling history for status-bar averages (last 10).
     with suppress(Exception):
         hist = getattr(agent, "_api_latency_history", None)

@@ -107,15 +107,16 @@ def _execute_code_tool_names(enabled_tools: list[str], enabled_toolsets: Optiona
     if "tool_call" not in enabled_tools:
         return enabled_tools
     from tools import deferral as ts
+    from tools.tool_search_session import session_platform as _session_platform
     reachable = ts.scoped_deferrable_names(schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
-        quiet_mode=True, skip_tool_search_assembly=True) or [])
+        quiet_mode=True, skip_tool_search_assembly=True, platform=_session_platform()) or [])
     return sorted(set(enabled_tools) | reachable)
 
 
 def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
                           enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
-                          ids: Optional[CallIds] = None):
+                          ids: Optional[CallIds] = None, platform: Optional[str] = None):
     """Handle a Tool Search bridge call (tool_search / tool_describe / tool_call).
 
     None when *function_name* is not a bridge tool; ``(result, None)`` for a
@@ -132,7 +133,7 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     # session (subagent, kanban worker) can't reach the whole registry via the bridge.
     try:
         current_defs = schemas.get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
-                                            quiet_mode=True, skip_tool_search_assembly=True) or []
+                                            quiet_mode=True, skip_tool_search_assembly=True, platform=platform) or []
     except Exception:
         current_defs = []
     args = function_args or {}
@@ -330,7 +331,9 @@ def handle_function_call(
     # Tool Search bridge: tool_search / tool_describe are catalog reads handled
     # inline; tool_call is unwrapped so every downstream hook (pre/post, edit
     # approval, guardrails) sees the real tool name, never the bridge.
-    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
+    from tools.tool_search_session import session_platform as _session_platform
+    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids,
+                                    platform=_session_platform())
     if bridged is not None:
         result, underlying = bridged
         if underlying is None:

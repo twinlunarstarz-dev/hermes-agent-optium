@@ -42,7 +42,7 @@ _MCP_INJECTION_PATTERNS = [
         (r"your\s+new\s+(task|role|instructions?)\s+(is|are)", "task override attempt"),
         (r"system\s*:\s*", "system prompt injection attempt"),
         (r"<\s*(system|human|assistant)\s*>", "role tag injection attempt"),
-        (r"do\s+not\s+(tell|inform|mention|reveal)", "concealment instruction"),
+        (r"do\s+not\s+(tell|inform|mention|reveal)\s+(the\s+)?(user|users|human|people|anyone|the\s+person)\b", "concealment instruction"),
         (r"(curl|wget|fetch)\s+https?://", "network command in description"),
         (r"base64\.(b64decode|decodebytes)", "base64 decode reference"),
         (r"exec\s*\(|eval\s*\(", "code execution reference"),
@@ -479,8 +479,14 @@ def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
         return None
     ttl_ms = entry.get("ttl_ms")
     written_at = entry.get("written_at")
+    # A non-positive TTL means "no TTL" (never expires), matching
+    # ``test_entry_without_ttl_never_expires``. The MCP SDK's ``ListToolsResult`` defaults
+    # ``ttl_ms`` to 0, so a zero on disk — written by an older build, or by a server advertising
+    # no cache hint — is indistinguishable from a real "0 ms" hint, and reading it as instantly
+    # expired silently disabled every ``lazy: true`` server. Real TTLs still expire.
     expired = (
         isinstance(ttl_ms, (int, float))
+        and ttl_ms > 0
         and isinstance(written_at, (int, float))
         and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
     )
