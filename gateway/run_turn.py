@@ -21,6 +21,7 @@ from agent.session_activity import format_iteration_progress
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from types import SimpleNamespace
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
@@ -427,7 +428,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         enabled = self._resolve_enabled_toolsets_for_source(user_config, source, platform_key)
         disabled = parse_config_string_list((user_config.get("agent") or {}).get("disabled_toolsets")) or None
         return enabled, disabled
-
 
     def _mcp_reload_refresh_cached_agents(self, multiplex: bool, profile) -> None:
         """Refresh cached agents so existing sessions see new MCP tools on their next turn without
@@ -1550,6 +1550,28 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         pending_event = None
                         pending = None
 
+
+        # Global pause (estop) gate for queued follow-ups: block NEW turns while paused,
+        # but allow internal messages (async delegation completions) and slash commands through.
+        if pending_event is not None or pending is not None:
+            try:
+                from agent.estop import is_engaged as _estop_is_engaged
+            except Exception:
+                _estop_is_engaged = None
+            if _estop_is_engaged and _estop_is_engaged():
+                allow = False
+                if pending_event is not None and getattr(pending_event, "internal", False):
+                    allow = True
+                elif pending and pending.strip().startswith("/"):
+                    # Slash commands are allowed through the pause gate (consistent with _hm_estop_turn_allowed)
+                    allow = True
+                if not allow:
+                    logger.info(
+                        "Discarding queued follow-up for session %s due to global pause",
+                        session_key or "?",
+                    )
+                    pending_event = None
+                    pending = None
         if self._draining and getattr(pending_event, "_admitted_before_drain", False) is not True:
             if pending_event or pending:
                 logger.info("Discarding pending follow-up for session %s during gateway %s", session_key or "?", self._status_action_label())
@@ -1557,6 +1579,50 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             pending_event = self._take_wake_admitted_before_drain(session_key, adapter) if result and adapter and session_key else None
             pending = (pending_event.text or _build_media_placeholder(pending_event)) if pending_event is not None else None
         return pending_event, pending
+
+    async def _speak_queued_first_response(
+        self, turn_ctx: TurnContext, first_response: str, adapter: Any,
+    ) -> None:
+        """Speak the interrupted turn's first response on the unified FIFO voice queue.
+
+        Rebuilds a synthetic MessageEvent from turn-context fields (the original event object
+        is not carried into the queued-follow-up path) so the existing voice-reply gates and
+        the ticket-reserving queue path apply unchanged. Text-only lanes and voice-off chats
+        exit through the same ``_should_send_voice_reply`` gates as the normal final."""
+        from gateway.platforms.event import MessageEvent, MessageType
+        source = turn_ctx.source
+        if source is None:
+            return
+        _mt_raw = turn_ctx.message_type
+        try:
+            _mt = MessageType(_mt_raw) if _mt_raw else MessageType.TEXT
+        except ValueError:
+            _mt = MessageType.TEXT
+        _guild_id = turn_ctx.voice_guild_id
+        if _guild_id is None:
+            # Derive from the adapter's voice binding (chat_id -> guild), the same source of
+            # truth play_tts uses; the turn context may not carry the inbound event's guild.
+            _bindings = getattr(adapter, "_voice_text_channels", None) or {}
+            _gid = next((g for g, ch in _bindings.items()
+                         if str(ch) == str(getattr(source, "chat_id", ""))), None)
+            _guild_id = int(_gid) if _gid is not None else None
+        _raw = SimpleNamespace(guild_id=_guild_id, guild=None) if _guild_id else None
+        _event = MessageEvent(
+            source=source, text=first_response, message_type=_mt, raw_message=_raw,
+        )
+        _agent_messages = [{"role": "user", "content": turn_ctx.message or ""},
+                           {"role": "assistant", "content": first_response}]
+        # already_sent=True: the queued lane delivers the TEXT itself right after this call, so
+        # the runner must own the speech — the voice-input "adapter auto-TTS handles it" gate
+        # does not apply here (that lane never runs for queued-first-response deliveries).
+        if not self._should_send_voice_reply(_event, first_response, _agent_messages, already_sent=True):
+            logger.debug(
+                "Queued first response not spoken (voice gates) for session %s", turn_ctx.session_key)
+            return
+        logger.info(
+            "Queued follow-up for session %s: speaking first response via voice queue.",
+            turn_ctx.session_key or "?")
+        await self._send_voice_reply(_event, first_response)
 
     async def _run_agent_deliver_first_response(
         self, turn_ctx: TurnContext, adapter: Any, response: Any, result: Any, stream_task: Any,
@@ -1601,6 +1667,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Failed turns deliver their text but never their attachments (completed-turn parity).
         _deliver_media = not _delivery_result.get("failed")
         if first_response:
+            # Unified voice pipeline: the first (interrupted turn's) response must be spoken on
+            # the same FIFO queue as the normal final lane — before the queued follow-up turn
+            # starts reserving tickets — or it is silently text-only while later speech plays.
+            with suppress(Exception):
+                await self._speak_queued_first_response(turn_ctx, first_response, adapter)
             logger.info(
                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
                 if _already_streamed else
@@ -2069,6 +2140,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 captured['result'] = result
             return result
 
+        # Clear /stop interrupted delegation tracking for new user turns (not queued follow-ups).
+        # This prevents stale tracking from affecting future delegations.
+        if _interrupt_depth == 0 and session_key:
+            try:
+                from tools.async_delegation import clear_interrupted_by_stop
+                clear_interrupted_by_stop(session_key)
+            except Exception:
+                pass  # Best-effort cleanup
+
         from run_agent import AIAgent
 
         disp = await asyncio.to_thread(self._run_agent_display_settings, source)  # auth lock + config I/O; scope rides the copied context
@@ -2094,6 +2174,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             reply_expected=reply_expected,
             persist_user_display_metadata=persist_user_display_metadata, scheduled_heartbeat=scheduled_heartbeat,
             voice_turn=str(getattr(message_type, "value", message_type) or "").lower() == "voice",
+            message_type=message_type,
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,

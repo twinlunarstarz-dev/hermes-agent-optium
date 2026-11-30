@@ -691,6 +691,11 @@ export const api = {
   // Cron jobs
   getCronJobs: (profile = "all") =>
     fetchJSON<CronJob[]>(`/api/cron/jobs?profile=${encodeURIComponent(profile)}`),
+  
+  getCronJobRuns: (jobId: string, profile = "default", limit = 20) =>
+    fetchJSON<{ runs: CronJobRun[]; limit: number }>(
+      `/api/cron/jobs/${encodeURIComponent(jobId)}/runs?profile=${encodeURIComponent(profile)}&limit=${limit}`,
+    ),
   getCronDeliveryTargets: (profile = "default") =>
     fetchJSON<{ targets: CronDeliveryTarget[] }>(
       `/api/cron/delivery-targets?profile=${encodeURIComponent(profile)}`,
@@ -722,6 +727,8 @@ export const api = {
     fetchJSON<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/trigger?profile=${encodeURIComponent(profile)}`, { method: "POST" }),
   deleteCronJob: (id: string, profile = "default") =>
     fetchJSON<{ ok: boolean }>(`/api/cron/jobs/${encodeURIComponent(id)}?profile=${encodeURIComponent(profile)}`, { method: "DELETE" }),
+  deleteCronJobRuns: (jobId: string, runIds: string[], profile = "default") =>
+    fetchJSON<{ ok: boolean; deleted: number; skipped: string[] }>(`/api/cron/jobs/${encodeURIComponent(jobId)}/runs?run_ids=${encodeURIComponent(runIds.join(","))}&profile=${encodeURIComponent(profile)}`, { method: "DELETE" }),
 
   // Automation Blueprints — parameterized automation blueprints
   getAutomationBlueprints: (profile = "default") =>
@@ -823,6 +830,22 @@ export const api = {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content }),
+      },
+    ),
+  getProfileVoice: (name: string) =>
+    fetchJSON<ProfileVoiceResult>(
+      `/api/profiles/${encodeURIComponent(name)}/voice`,
+    ),
+  updateProfileVoice: (
+    name: string,
+    voice: Partial<ProfileVoiceClone> & { base_voice?: string },
+  ) =>
+    fetchJSON<ProfileVoiceResult>(
+      `/api/profiles/${encodeURIComponent(name)}/voice`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(voice),
       },
     ),
 
@@ -2112,6 +2135,23 @@ export interface ActiveProfileInfo {
   current: string;
 }
 
+export interface ProfileVoiceClone {
+  enabled: boolean | null;
+  ref_audio: string | null;
+  ref_text: string | null;
+  model_dir: string | null;
+  mode: string | null;
+  seed: number | null;
+}
+
+export interface ProfileVoiceResult {
+  ok: boolean;
+  provider: string;
+  clone: ProfileVoiceClone;
+  base_voice: string;
+  model_dir: string;
+}
+
 export interface ProfileDescribeAutoResult {
   ok: boolean;
   reason: string;
@@ -2236,6 +2276,26 @@ export interface CronDeliveryTarget {
   name: string;
   home_target_set: boolean;
   home_env_var: string | null;
+}
+
+export interface CronJobRun {
+  id: string;
+  source: string | null;
+  model: string | null;
+  title: string | null;
+  started_at: number;
+  ended_at: number | null;
+  last_active: number;
+  is_active: boolean;
+  message_count: number;
+  tool_call_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  preview: string | null;
+  error_detail?: string | null;
+  profile?: string;
+  archived?: boolean;
+  cwd?: string | null;
 }
 
 export interface SkillInfo {

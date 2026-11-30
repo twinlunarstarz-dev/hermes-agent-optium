@@ -522,6 +522,16 @@ class GatewayAgentCacheMixin:
             with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
                                  session_key, exc_info=True):
                 request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+            # The successor slot's agent may wait on a turn lease a superseded turn of this process still
+            # holds (its slot was reassigned, so it is not reachable above). Stop those too, or /stop
+            # leaves that turn running and renewing the lease, and every later message waits on it.
+            from agent.turn_facade_lease import preempt_live_turn_leases
+            with _log_suppressed(logging.WARNING, "Failed to preempt superseded turn leases for %s; continuing",
+                                 session_key, exc_info=True):
+                preempt_live_turn_leases(
+                    str(getattr(running_agent, "session_id", "") or ""), interrupt_reason or "",
+                    exclude=running_agent,
+                )
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
         # Bump the generation BEFORE scheduling the reap thread and capture the post-bump value:
@@ -564,7 +574,12 @@ class GatewayAgentCacheMixin:
         # The turn's hard interrupt reaches only its in-turn children; background delegations were
         # detached at dispatch and would otherwise run to completion and wake the session later.
         # Each interrupted unit still returns as a completion (status=interrupted, partial output).
-        from tools.async_delegation import interrupt_for_session
+        # Track their delegation IDs so we can suppress their wake messages (which would start new turns).
+        from tools.async_delegation import interrupt_for_session, _session_records, _ACTIVE_STATES, mark_interrupted_by_stop
+        targets = _session_records(_ACTIVE_STATES, session_key, "", str(getattr(running_agent, "session_id", "") or ""))
+        deleg_ids = [r.get("delegation_id") for r in targets if r.get("delegation_id")]
+        if deleg_ids:
+            mark_interrupted_by_stop(session_key, deleg_ids)
         interrupt_for_session(
             session_key=session_key, reason=invalidation_reason,
             parent_session_id=str(getattr(running_agent, "session_id", "") or ""))
@@ -611,6 +626,10 @@ class GatewayAgentCacheMixin:
                     overflow.remove(wake)
             if wake is not None:
                 adapter._pending_messages[session_key] = wake
+            else:
+                # Explicitly discard any human pending message so it doesn't become a queued
+                # follow-up after the interrupt completes. This ensures /stop actually stops.
+                adapter._pending_messages.pop(session_key, None)
         if state is not None:
             state.persistent.pending_command_text = None
         if release_running_state:

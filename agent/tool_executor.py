@@ -378,6 +378,7 @@ def _tool_search_scoped_names(agent) -> frozenset:
         from tools import tool_search as _ts
     except Exception:
         return frozenset()
+
     try:
         return _ts.scoped_deferrable_names(model_tools.get_tool_definitions(
             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
@@ -1609,6 +1610,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     """Execute tool calls concurrently; results are appended in original call order.
     ``finalize=False`` skips end-of-batch budget enforcement and /steer injection (the
     segmented dispatcher owns turn-end work)."""
+    from tools.tool_search_session import set_session_extra_defs, set_session_platform
+    set_session_extra_defs(getattr(agent, "_bridge_extra_defs", None))
+    set_session_platform(getattr(agent, "platform", None))
     tool_calls = assistant_message.tool_calls
     num_tools = len(tool_calls)
     _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
@@ -1894,6 +1898,10 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+    """Execute tool calls sequentially, honouring terminal-approval batches."""
+    from tools.tool_search_session import set_session_extra_defs, set_session_platform
+    set_session_extra_defs(getattr(agent, "_bridge_extra_defs", None))
+    set_session_platform(getattr(agent, "platform", None))
     from types import SimpleNamespace
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):

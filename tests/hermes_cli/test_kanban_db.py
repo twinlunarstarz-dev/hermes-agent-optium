@@ -208,6 +208,40 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
 
 
 
+def test_live_worker_with_missing_heartbeat_is_reclaimed_after_claim_expiry(
+    kanban_home, monkeypatch,
+):
+    """A live PID without an initial heartbeat must not keep a stale claim alive.
+
+    Regression: a worker can be alive but have never emitted a heartbeat.  Once
+    its claim is already expired, treating ``last_heartbeat_at = NULL`` as fresh
+    allowed the dispatcher to extend the claim forever instead of reclaiming it.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="missing heartbeat", assignee="a")
+        host = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, t, claimer=f"{host}:worker")
+        kbd._set_worker_pid(conn, t, 12345)
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = NULL "
+            "WHERE id = ?",
+            (int(time.time()) - 1, t),
+        )
+        conn.commit()
+
+        # First call is the stale-claim liveness check.  Subsequent calls model
+        # the worker disappearing when the reclaim path attempts termination.
+        alive_calls = iter((True, False))
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: next(alive_calls, False))
+        assert kb.release_stale_claims(conn, signal_fn=lambda _pid, _sig: None) == 1
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (t,)
+        ).fetchone()["status"] == "ready"
+
+
+
 def test_stale_claim_reclaim_event_records_diagnostic_payload(
     kanban_home, monkeypatch,
 ):
@@ -1747,6 +1781,153 @@ def _set_task_status(conn: sqlite3.Connection, task_id: str, status: str) -> Non
 
 # Stale detection — detect_stale_running
 # ---------------------------------------------------------------------------
+
+
+def _seed_silent_live_worker(conn, title):
+    """A running task whose worker is alive but has not heartbeat past the max-stale window."""
+    import hermes_cli.kanban_db as _kb
+
+    t = kb.create_task(conn, title=title, assignee="a")
+    host = _kb._claimer_id().split(":", 1)[0]
+    kb.claim_task(conn, t, claimer=f"{host}:worker")
+    kbd._set_worker_pid(conn, t, 12345)
+    now = int(time.time())
+    conn.execute(
+        "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? WHERE id = ?",
+        (now - 1, now - (61 * 60), t),
+    )
+    conn.commit()
+    return t
+
+
+def _claim_extended_reasons(conn, task_id):
+    return [
+        json.loads(row["payload"]).get("reason")
+        for row in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claim_extended'",
+            (task_id,),
+        )
+    ]
+
+
+def test_stale_claim_extends_while_local_model_is_processing(kanban_home, monkeypatch):
+    """A live worker whose heartbeat went stale is NOT reclaimed while this host's model
+    server reports a processing slot.
+
+    The heartbeat gap is one long tool-free LLM call, not a wedge — reclaiming there kills
+    a healthy worker and restarts its stage from zero. Regression for the dbz-shorts QA runs
+    reclaimed five times while the local model was mid-generation.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _seed_silent_live_worker(conn, "slow local model")
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
+        monkeypatch.setattr(_kb, "_llm_processing_veto", lambda: True)
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 0
+        row = conn.execute(
+            "SELECT status, consecutive_failures, claim_expires FROM tasks WHERE id = ?", (t,)
+        ).fetchone()
+        assert row["status"] == "running"
+        assert row["consecutive_failures"] == 0
+        assert row["claim_expires"] > int(time.time())
+        assert _claim_extended_reasons(conn, t) == ["llm_processing"]
+        assert "reclaimed" not in [e.kind for e in kb.list_events(conn, t)]
+
+
+def test_stale_claim_reclaims_when_local_model_is_idle(kanban_home, monkeypatch):
+    """Silence plus an idle model server is still a reclaim: the gate must not mask a wedge."""
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _seed_silent_live_worker(conn, "wedged worker")
+        monkeypatch.setattr(_kb, "_llm_processing_veto", lambda: False)
+        # First call is the stale-claim liveness check; the second models the worker
+        # disappearing when the reclaim path attempts termination.
+        alive = iter((True, False))
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: next(alive, False))
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 1
+        row = conn.execute(
+            "SELECT status, consecutive_failures FROM tasks WHERE id = ?", (t,)
+        ).fetchone()
+        assert row["status"] == "ready"
+        assert row["consecutive_failures"] == 1
+        assert _claim_extended_reasons(conn, t) == []
+
+
+def test_llm_idle_gate_disabled_restores_heartbeat_only_reclaim(kanban_home, monkeypatch):
+    """``HERMES_KANBAN_LLM_IDLE_GATE=0`` opts out, even while the model server is processing.
+
+    The gate is an operator switch, not a hard rule: a deployment that wants heartbeat-only
+    reclaim must be able to get it back without editing code.
+    """
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_liveness
+
+    monkeypatch.setenv("HERMES_KANBAN_LLM_IDLE_GATE", "0")
+    monkeypatch.setattr(kanban_liveness, "local_llm_busy", lambda **kwargs: True)
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+
+    with kbc.connect() as conn:
+        t = _seed_silent_live_worker(conn, "gate off")
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 1
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (t,)
+        ).fetchone()["status"] == "ready"
+
+
+def _seed_overrun_silent_task(conn, title):
+    """A running task past its stale bound whose heartbeat is older than the 1h gap."""
+    import hermes_cli.kanban_db as _kb
+
+    t = kb.create_task(conn, title=title, assignee="a")
+    host = _kb._claimer_id().split(":", 1)[0]
+    kb.claim_task(conn, t, claimer=f"{host}:worker")
+    kbd._set_worker_pid(conn, t, 12345)
+    old = int(time.time()) - (5 * 3600)
+    conn.execute(
+        "UPDATE tasks SET started_at = ?, last_heartbeat_at = ? WHERE id = ?", (old, old, t)
+    )
+    conn.execute(
+        "UPDATE task_runs SET started_at = ? "
+        "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+        (old, t),
+    )
+    conn.commit()
+    return t
+
+
+def test_detect_stale_running_defers_while_local_model_is_processing(kanban_home, monkeypatch):
+    """The 4h/1h stale sweep must also consult the model server before killing a live worker."""
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _seed_overrun_silent_task(conn, "long run")
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
+        monkeypatch.setattr(_kb, "_llm_processing_veto", lambda: True)
+        assert kbd.detect_stale_running(conn, stale_timeout_seconds=60) == []
+        row = conn.execute(
+            "SELECT status, claim_expires FROM tasks WHERE id = ?", (t,)
+        ).fetchone()
+        assert row["status"] == "running"
+        assert row["claim_expires"] > int(time.time())
+        assert _claim_extended_reasons(conn, t) == ["llm_processing"]
+
+
+def test_detect_stale_running_reclaims_when_local_model_is_idle(kanban_home, monkeypatch):
+    """No heartbeat and an idle model server: the sweep reclaims as before."""
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _seed_overrun_silent_task(conn, "truly stuck")
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        monkeypatch.setattr(_kb, "_llm_processing_veto", lambda: False)
+        assert kbd.detect_stale_running(conn, stale_timeout_seconds=60) == [t]
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (t,)
+        ).fetchone()["status"] != "running"
+
+
 
 
 

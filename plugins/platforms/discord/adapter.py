@@ -15,6 +15,7 @@ import datetime as dt
 import hashlib
 import inspect
 import json
+import urllib.request
 import logging
 import math
 import os
@@ -210,6 +211,8 @@ _DISCORD_SELECT_PLACEHOLDER_LIMIT = 150
 # Discord caps a single select menu at 25 options; a View holds at most 5 rows.
 _DISCORD_SELECT_MAX_OPTIONS = 25
 _DISCORD_SELECT_MAX_ROWS = 5
+# Routing-select placeholder row: re-renders the step (no routing change).
+_ROUTING_MENU_PLACEHOLDER = "__select__"
 # Model-select capacity: keep 2 rows for Back/Cancel, fill the rest with selects.
 _DISCORD_MODEL_SELECT_CAPACITY = (_DISCORD_SELECT_MAX_ROWS - 2) * _DISCORD_SELECT_MAX_OPTIONS
 _DISCORD_BUTTON_LABEL_LIMIT = 80
@@ -1244,6 +1247,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
         # Continuous voice mixer per guild (ambient bed + ducked speech) so acks/TTS/thinking overlap.
         self._voice_mixers: dict[int, Any] = {}  # guild_id -> VoiceMixer
+        # FIFO playback per active guild. Synthesis may overlap, but clips play in arrival order.
+        self._voice_speech_queues: dict[int, "asyncio.Queue[str]"] = {}
+        self._voice_speech_tasks: dict[int, asyncio.Task] = {}
+        self._voice_speech_queue_limit = 32
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: dict[str, Any] = self._load_voice_fx_config()
         # Threads the bot participated in (no @mention needed there); persisted across restarts.
@@ -2998,6 +3005,146 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.debug("Could not build reply-to reference: %s", e)
             return None
 
+    async def _maybe_speak_interim_in_voice(self, chat_id: str, content: str, metadata: dict) -> None:
+        """Speak interim agent messages in voice channel when appropriate.
+
+        This runs fire-and-forget so it never blocks the text send path.
+        Only speaks when:
+        - User is in a voice channel (guild_id resolved from chat)
+        - Voice mode is "all" or ("voice_only" + voice-origin turn)
+        - Content is interim (metadata["_interim_send"] is True) or a non-final user-facing send
+        - Content passes filters (no "Error:", not empty, not markdown/code-only)
+        """
+        try:
+            # Resolve guild id from the channel / thread parent. discord.py channel
+            # objects expose ``guild.id`` (there is no ``guild_id`` attribute on
+            # TextChannel/Thread in discord.py 2.x), so read both shapes.
+            channel = await self._resolve_channel(chat_id)
+            if channel is None:
+                logger.info("[Discord] interim-speak skip: channel %s unresolved", chat_id)
+                return
+            guild_obj = getattr(channel, "guild", None)
+            guild_id = getattr(guild_obj, "id", None) or getattr(channel, "guild_id", None)
+            if guild_id is None:
+                logger.info("[Discord] interim-speak skip: no guild for chat %s", chat_id)
+                return
+            if not self.is_in_voice_channel(guild_id):
+                logger.info(
+                    "[Discord] interim-speak skip: bot not in voice channel (guild=%s)", guild_id)
+                return
+
+            # Voice mode gate
+            mode_getter = getattr(self, "_voice_mode_getter", None)
+            if mode_getter is None:
+                logger.info("[Discord] interim-speak skip: no voice mode getter wired")
+                return
+            voice_mode = mode_getter(chat_id)
+            if voice_mode == "off":
+                logger.info("[Discord] interim-speak skip: voice mode off (chat=%s)", chat_id)
+                return
+            # "all" mode speaks everything; "voice_only" only speaks voice-origin turns
+            is_voice_origin = bool(metadata.get("_voice_origin", False))
+            if voice_mode == "voice_only" and not is_voice_origin:
+                logger.info(
+                    "[Discord] interim-speak skip: voice_only mode, non-voice origin (chat=%s)", chat_id)
+                return
+
+            # Content filters
+            # Skip finals (run_voice speaks them separately); only speak interims
+            if not metadata.get("_interim_send", False):
+                logger.info("[Discord] interim-speak skip: not an interim send (chat=%s)", chat_id)
+                return
+
+            # Strip via prepare_spoken_text and skip if result < 10 chars
+            from tools.tts_text_normalize import prepare_spoken_text
+            spoken = prepare_spoken_text(content, max_chars=None)
+            if len(spoken.strip()) < 10:
+                logger.info(
+                    "[Discord] interim-speak skip: spoken text too short after normalize (chat=%s)", chat_id)
+                return
+
+            # Skip if contains "Error:"
+            if "Error:" in spoken:
+                logger.info("[Discord] interim-speak skip: error text (chat=%s)", chat_id)
+                return
+
+            # Split normalized text into sentences, cap at ~400 chars per chunk so each TTS call is bounded
+            import re as re_mod
+            sentences = [s.strip() for s in re_mod.split(r"(?<=[.!?])\s+", spoken) if s.strip()]
+            chunks: list[str] = []
+            current = ""
+            for sentence in sentences:
+                trial = (current + " " + sentence).strip() if current else sentence
+                if len(trial) <= 400:
+                    current = trial
+                else:
+                    if current:
+                        chunks.append(current)
+                    current = sentence
+            if current:
+                chunks.append(current)
+
+            if not chunks:
+                return
+
+            # Reserve before synthesis so FIFO order follows visible-message arrival, not TTS
+            # completion order. All sentence clips for one assistant message share this ticket.
+            guild_id_int = int(guild_id)
+            ticket = self.reserve_voice_speech(guild_id_int)
+            if ticket is None:
+                logger.warning(
+                    "[Discord] interim-speak: speech queue overflow, dropping interim (guild=%d, chat=%s)",
+                    guild_id_int, chat_id)
+                return
+            logger.info(
+                "[Discord] interim-speak: reserved ticket=%s, synthesizing %d chunk(s) (guild=%d, chat=%s)",
+                ticket, len(chunks), guild_id_int, chat_id)
+
+            # Fire-and-forget: schedule TTS so send() never blocks on synthesis or playback.
+            import asyncio as _asyncio
+            from tools.tts_tool import text_to_speech_tool
+
+            async def _speak_sentences():
+                paths: list[str] = []
+                handed_off = False
+                import uuid as _uuid_mod
+                try:
+                    for chunk in chunks:
+                        tmp_path = os.path.join(
+                            tempfile.gettempdir(), "hermes_voice", f"interim_{_uuid_mod.uuid4().hex[:12]}.mp3")
+                        actual_path = tmp_path
+                        try:
+                            result = await _asyncio.to_thread(
+                                text_to_speech_tool, text=chunk, output_path=tmp_path
+                            )
+                            data = json.loads(result) if isinstance(result, str) else {}
+                            actual_path = str(data.get("file_path") or tmp_path)
+                            if data.get("success") and os.path.isfile(actual_path):
+                                paths.append(actual_path)
+                            else:
+                                actual_path = None
+                        except Exception as e:
+                            actual_path = None
+                            logger.debug("_maybe_speak_interim_in_voice sentence failed: %s", e)
+                        finally:
+                            if actual_path is None:
+                                with suppress(OSError):
+                                    os.unlink(tmp_path)
+
+                    if paths:
+                        handed_off = self.enqueue_voice_speech_batch(guild_id_int, paths, ticket=ticket)
+                    if not handed_off:
+                        self.cancel_voice_speech_reservation(guild_id_int, ticket)
+                finally:
+                    if not handed_off:
+                        for path in paths:
+                            with suppress(OSError):
+                                os.unlink(path)
+
+            _asyncio.create_task(_speak_sentences())
+        except Exception as e:
+            logger.debug("_maybe_speak_interim_in_voice unexpected error: %s", e, exc_info=True)
+
     async def send(
         self,
         chat_id: str,
@@ -3066,6 +3213,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await self._nonconversational_messages.mark_many(message_ids)
                 elif not _looks_like_nonconversational_history_message(content):
                     self._last_self_message_id[_target_id] = message_ids[-1]
+                # Speak interim messages in voice channel (fire-and-forget, won't block send)
+                if metadata and metadata.get("_interim_send"):
+                    await self._maybe_speak_interim_in_voice(chat_id, content, metadata)
             # Connection-shaped failure (WS drop / closed session): use the ledger's runtime-retryable
             # marker so the reconnect sweep can replay this final response instead of stranding it until a
             # process restart (#95382 silent partial loss).
@@ -3330,11 +3480,50 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
 
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
-        """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment."""
+        """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment.
+
+        Unified pipeline: VC playback goes through the per-guild FIFO speech queue
+        (reserve ticket → enqueue batch) so finals interleave strictly in arrival
+        order with interim speech, instead of jumping the queue via direct playback.
+        Queue overflow / enqueue failure falls back to direct playback so audio is
+        never silently dropped."""
         for gid, text_ch_id in self._voice_text_channels.items():
             if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):
-                logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
-                success = await self.play_in_voice_channel(gid, audio_path)
+                gid_int = int(gid)
+                _reserve = getattr(self, "reserve_voice_speech", None)
+                _queues_ready = isinstance(getattr(self, "_voice_speech_queues", None), dict)
+                ticket = _reserve(gid_int) if (callable(_reserve) and _queues_ready) else None
+                if ticket is not None:
+                    # Own the queued copy: callers (base.py auto-TTS finally / run_voice cleanup)
+                    # delete the original temp file as soon as play_tts returns, but the FIFO
+                    # queue may sit behind interim clips for minutes. Copy to a queue-owned
+                    # temp name; the mixer/drainer owns and deletes the copy after playback.
+                    import shutil as _shutil
+                    import uuid as _uuid
+                    queued_path = os.path.join(
+                        tempfile.gettempdir(), "hermes_voice",
+                        f"queued_final_{_uuid.uuid4().hex[:12]}.mp3")
+                    try:
+                        os.makedirs(os.path.dirname(queued_path), exist_ok=True)
+                        _shutil.copyfile(audio_path, queued_path)
+                    except OSError as _copy_err:
+                        logger.warning(
+                            "[%s] Final TTS queue copy failed (%s); falling back to direct playback",
+                            self.name, _copy_err)
+                        queued_path = None
+                    if queued_path and os.path.isfile(queued_path):
+                        if self.enqueue_voice_speech_batch(gid_int, [queued_path], ticket=ticket):
+                            logger.info(
+                                "[%s] Queued final TTS in speech queue (guild=%d, ticket=%s, file=%s)",
+                                self.name, gid_int, ticket, os.path.basename(queued_path))
+                            return SendResult(success=True)
+                        self.cancel_voice_speech_reservation(gid_int, ticket)
+                        with suppress(OSError):
+                            os.unlink(queued_path)
+                    else:
+                        self.cancel_voice_speech_reservation(gid_int, ticket)
+                logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid_int)
+                success = await self.play_in_voice_channel(gid_int, audio_path)
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
@@ -3476,6 +3665,171 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_mixers[guild_id] = mixer
         logger.info("Voice mixer installed (guild=%d, ambient=%s)", guild_id, bool(ambient))
 
+    def _voice_speech_state(self, guild_id: int) -> dict:
+        """Get or create per-guild reservation state; each guild owns one playback worker."""
+        states = getattr(self, "_voice_speech_states", None)
+        if states is None:
+            states = {}
+            self._voice_speech_states = states
+        guild_id = int(guild_id)
+        state = states.get(guild_id)
+        if state is None:
+            queues = getattr(self, "_voice_speech_queues", None)
+            if queues is None:
+                queues = {}
+                self._voice_speech_queues = queues
+            queue = queues.get(guild_id)
+            if queue is None:
+                queue = asyncio.Queue(maxsize=int(getattr(self, "_voice_speech_queue_limit", 32)))
+                queues[guild_id] = queue
+            state = {
+                "queue": queue,
+                "slots": {},
+                "next_ticket": 0,
+                "next_to_play": 0,
+                "pending": queue.qsize(),
+                "closed": False,
+            }
+            states[guild_id] = state
+        return state
+
+    def reserve_voice_speech(self, guild_id: int) -> Optional[int]:
+        """Reserve one message's position before synthesis; reject-new bounds outstanding work."""
+        state = self._voice_speech_state(guild_id)
+        limit = int(getattr(self, "_voice_speech_queue_limit", 32))
+        if state["closed"] or state["pending"] >= limit:
+            logger.warning("Discord voice speech queue full for guild=%d; dropping newest message", guild_id)
+            return None
+        ticket = state["next_ticket"]
+        state["next_ticket"] += 1
+        state["pending"] += 1
+        state["slots"][ticket] = {"ready": asyncio.Event(), "paths": None, "pending": True}
+        return ticket
+
+    def _publish_voice_speech(self, guild_id: int, ticket: int, paths: tuple) -> bool:
+        state = self._voice_speech_state(guild_id)
+        slot = state["slots"].get(ticket)
+        if state["closed"] or slot is None or slot["paths"] is not None:
+            return False
+        slot["paths"] = paths
+        slot["ready"].set()
+        task = getattr(self, "_voice_speech_tasks", {}).get(int(guild_id))
+        if task is None or task.done():
+            task = asyncio.create_task(self._drain_voice_speech_queue(int(guild_id)))
+            self._voice_speech_tasks[int(guild_id)] = task
+        return True
+
+    def enqueue_voice_speech(
+        self, guild_id: int, audio_path: str, *, ticket: Optional[int] = None
+    ) -> bool:
+        """Publish one synthesized clip against its reserved message-arrival ticket."""
+        if ticket is None:
+            ticket = self.reserve_voice_speech(guild_id)
+        if ticket is None:
+            return False
+        return self._publish_voice_speech(guild_id, ticket, (str(audio_path),))
+
+    def enqueue_voice_speech_batch(
+        self, guild_id: int, audio_paths: List[str], *, ticket: Optional[int] = None
+    ) -> bool:
+        """Publish all parts of one assistant message at one reserved queue position."""
+        if ticket is None:
+            ticket = self.reserve_voice_speech(guild_id)
+        if ticket is None:
+            return False
+        paths = tuple(str(path) for path in audio_paths if path)
+        if not paths:
+            self.cancel_voice_speech_reservation(guild_id, ticket)
+            return False
+        return self._publish_voice_speech(guild_id, ticket, paths)
+
+    def cancel_voice_speech_reservation(self, guild_id: int, ticket: int) -> None:
+        """Release a reservation whose synthesis failed before audio was published."""
+        state = self._voice_speech_state(guild_id)
+        slot = state["slots"].get(ticket)
+        if slot is None:
+            return
+        if slot["pending"]:
+            slot["pending"] = False
+            state["pending"] = max(0, state["pending"] - 1)
+        slot["paths"] = ()
+        slot["ready"].set()
+        task = getattr(self, "_voice_speech_tasks", {}).get(int(guild_id))
+        if task is not None and not task.done():
+            # A failed earlier reservation still needs the worker to advance to its successor.
+            state["slots"].setdefault(ticket, slot)["ready"].set()
+
+    async def _drain_voice_speech_queue(self, guild_id: int) -> None:
+        """Play reserved message groups in arrival order with per-part failure isolation."""
+        state = self._voice_speech_state(guild_id)
+        queue = state["queue"]
+        current_paths: tuple = ()
+        queued = False
+        try:
+            while True:
+                if state["closed"]:
+                    return
+                ticket = state["next_to_play"]
+                slot = state["slots"].get(ticket)
+                if slot is None:
+                    # A worker is started only after a publish; no future reservation can
+                    # exist without a corresponding slot.
+                    return
+                await slot["ready"].wait()
+                if state["closed"]:
+                    return
+                current_paths = tuple(slot["paths"] or ())
+                state["slots"].pop(ticket, None)
+                state["next_to_play"] = ticket + 1
+                if slot["pending"]:
+                    slot["pending"] = False
+                    state["pending"] = max(0, state["pending"] - 1)
+                await queue.put(ticket)
+                queued = True
+                for audio_path in current_paths:
+                    try:
+                        await self.play_in_voice_channel(guild_id, audio_path)
+                    except Exception:
+                        logger.warning(
+                            "Discord voice speech item failed (guild=%d): %s",
+                            guild_id, audio_path, exc_info=True,
+                        )
+                    finally:
+                        with suppress(OSError):
+                            os.unlink(audio_path)
+                current_paths = ()
+                queue.task_done()
+                queued = False
+        except asyncio.CancelledError:
+            for audio_path in current_paths:
+                with suppress(OSError):
+                    os.unlink(audio_path)
+            if queued:
+                with suppress(Exception):
+                    queue.task_done()
+            raise
+
+    async def _cancel_voice_speech_queue(self, guild_id: int) -> None:
+        """Cancel playback and unlink every queued clip for a disconnect/reconnect boundary."""
+        guild_id = int(guild_id)
+        state = getattr(self, "_voice_speech_states", {}).get(guild_id)
+        if state is not None:
+            state["closed"] = True
+        task = getattr(self, "_voice_speech_tasks", {}).pop(guild_id, None)
+        if task and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        if state is not None:
+            for slot in state["slots"].values():
+                for path in slot["paths"] or ():
+                    with suppress(OSError):
+                        os.unlink(path)
+            state["slots"].clear()
+            state["pending"] = 0
+        getattr(self, "_voice_speech_states", {}).pop(guild_id, None)
+        getattr(self, "_voice_speech_queues", {}).pop(guild_id, None)
+
     def _lead_silence_bytes(self) -> bytes:
         """Silence prepended to speech clips: Discord's voice socket warm-up otherwise clips
         the first ~100-200ms. Returns b"" when ``lead_silence_ms`` <= 0 (opt-out)."""
@@ -3549,6 +3903,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
                 if existing.channel.id != channel.id:
+                    await self._cancel_voice_speech_queue(guild_id)
                     await existing.move_to(channel)
                 self._reset_voice_timeout(guild_id)
                 self._bind_voice_text_channel(guild_id, text_channel_id, source)
@@ -3577,6 +3932,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
+            await self._cancel_voice_speech_queue(guild_id)
             receiver = self._voice_receivers.pop(guild_id, None)
             pending_inputs = []
             if receiver:
@@ -6283,8 +6639,9 @@ def _define_discord_view_classes() -> None:
             await self._respond(interaction, "n", discord.Color.red(), "platform.discord.prompt.negate")
 
     class ModelPickerView(_HermesView):
-        """Two-step select-menu model picker: provider dropdown → model dropdown,
-        editing the original message in place. Times out after 2 minutes."""
+        """Three-step select-menu model picker: provider dropdown → model dropdown →
+        (OpenRouter only) upstream provider-routing dropdown, editing the original
+        message in place. Times out after 2 minutes."""
 
         def __init__(
             self, providers: list, current_model: str, current_provider: str, session_key: str,
@@ -6298,7 +6655,184 @@ def _define_discord_view_classes() -> None:
             self.on_model_selected = on_model_selected
             self._selected_provider: str = ""
             self._pending_expensive_model: str = ""
+            self._pending_routing_model: str = ""
+            self._routing_choices: Dict[str, Optional[dict]] = {}
             self._build_provider_select()
+
+        # OpenRouter endpoint quantization -> picker label ("Q4"/"Q8"/...).
+        _QUANT_LABELS = {
+            "int4": "Q4", "int8": "Q8", "fp4": "FP4", "fp6": "FP6",
+            "fp8": "FP8", "bf16": "BF16", "fp16": "FP16", "none": "Full",
+        }
+
+        @staticmethod
+        def _endpoint_provider_slug(endpoint: dict) -> str:
+            """OpenRouter routing slug for an endpoint record (``tag`` is ``<slug>/<quant>``)."""
+            tag = str(endpoint.get("tag") or "")
+            slug = tag.split("/", 1)[0].strip()
+            if slug:
+                return slug
+            return str(endpoint.get("provider_name") or "").strip().lower().replace(" ", "-")
+
+        @staticmethod
+        def _endpoint_price_per_m(endpoint: dict) -> Optional[float]:
+            """Blended (prompt + completion) price in USD per million tokens, or None."""
+            pricing = endpoint.get("pricing") or {}
+            try:
+                prompt = float(pricing.get("prompt") or 0)
+                completion = float(pricing.get("completion") or 0)
+            except (TypeError, ValueError):
+                return None
+            if prompt < 0 or completion < 0:
+                return None
+            return (prompt + completion) * 1e6
+
+        @staticmethod
+        def _openrouter_endpoints_sync(model_id: str) -> list:
+            """Live upstream endpoints for an OpenRouter model (public API, no key needed)."""
+            url = f"https://openrouter.ai/api/v1/models/{model_id}/endpoints"
+            req = urllib.request.Request(url, headers={"User-Agent": "Hermes-Gateway/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode()).get("data") or {}
+            endpoints = [e for e in (data.get("endpoints") or []) if e.get("status") == 0]
+            return endpoints or list(data.get("endpoints") or [])
+
+        def _routing_options(self, endpoints: list) -> list:
+            """Select options for the routing step: Auto, cheapest per hosted quantization,
+            fastest (when OpenRouter reports throughput), then each provider (strict).
+            Returns ``(value, label, description, routing_or_None)`` tuples where ``value``
+            is ``auto`` / ``quant:<q>`` / ``fast`` / ``prov:<slug>`` and ``routing`` is the
+            per-model ``provider:`` fragment (None = Auto, clears pins)."""
+            def _price_key(item):
+                return item[0] if item[0] is not None else float("inf")
+
+            best_quant: Dict[str, tuple] = {}
+            best_prov: Dict[str, tuple] = {}
+            for endpoint in endpoints:
+                slug = self._endpoint_provider_slug(endpoint)
+                if not slug:
+                    continue
+                price = self._endpoint_price_per_m(endpoint)
+                quant = str(endpoint.get("quantization") or "").strip().lower()
+                entry = (price, endpoint)
+                if quant and price is not None and (quant not in best_quant or price < best_quant[quant][0]):
+                    best_quant[quant] = entry
+                if slug not in best_prov or _price_key(entry) < _price_key(best_prov[slug]):
+                    best_prov[slug] = entry
+
+            options = [("auto", _t_discord("platform.discord.picker.routing_auto", _DISCORD_SELECT_FIELD_LIMIT), None, None)]
+            for quant, (price, endpoint) in sorted(best_quant.items(), key=lambda kv: kv[1][0]):
+                if quant == "unknown":
+                    continue  # unreported quantization — a pin would be meaningless
+                provider = endpoint.get("provider_name") or self._QUANT_LABELS.get(quant, quant)
+                options.append((
+                    f"quant:{quant}",
+                    _t_discord("platform.discord.picker.routing_cheapest", _DISCORD_SELECT_FIELD_LIMIT,
+                               quant=self._QUANT_LABELS.get(quant, quant.upper()), provider=provider),
+                    _t_discord("platform.discord.picker.routing_price", _DISCORD_SELECT_FIELD_LIMIT, price=f"{price:.2f}"),
+                    {"order": [self._endpoint_provider_slug(endpoint)], "allow_fallbacks": False,
+                     "quantizations": [quant]},
+                ))
+            fastest = max(
+                (e for e in endpoints
+                 if isinstance(e.get("throughput_last_30m"), (int, float)) and e["throughput_last_30m"] > 0),
+                key=lambda e: e["throughput_last_30m"], default=None)
+            if fastest is not None:
+                options.append((
+                    "fast",
+                    _t_discord("platform.discord.picker.routing_fastest", _DISCORD_SELECT_FIELD_LIMIT,
+                               provider=fastest.get("provider_name") or self._endpoint_provider_slug(fastest)),
+                    f"{fastest['throughput_last_30m']:.0f} tok/s (strict)",
+                    {"order": [self._endpoint_provider_slug(fastest)], "allow_fallbacks": False},
+                ))
+            for slug, (price, endpoint) in sorted(best_prov.items(), key=_price_key):
+                if len(options) >= _DISCORD_SELECT_MAX_OPTIONS:
+                    break
+                quant = str(endpoint.get("quantization") or "").strip().lower()
+                desc = (
+                    _t_discord("platform.discord.picker.routing_price", _DISCORD_SELECT_FIELD_LIMIT, price=f"{price:.2f}")
+                    if price is not None else self._QUANT_LABELS.get(quant, (quant or "?").upper()))
+                options.append((
+                    f"prov:{slug}",
+                    _t_discord("platform.discord.picker.routing_strict", _DISCORD_SELECT_FIELD_LIMIT,
+                               provider=endpoint.get("provider_name") or slug),
+                    desc, {"order": [slug], "allow_fallbacks": False},
+                ))
+            return options[:_DISCORD_SELECT_MAX_OPTIONS]
+
+        async def _maybe_show_routing_step(self, interaction, model_id: str) -> bool:
+            """Insert the upstream-routing select for OpenRouter models. False → fall through
+            to a plain switch (non-OpenRouter provider, endpoints fetch failed, or a single
+            un-pinnable endpoint)."""
+            if self._selected_provider != "openrouter":
+                return False
+            try:
+                endpoints = await asyncio.to_thread(self._openrouter_endpoints_sync, model_id)
+            except Exception:
+                logger.debug("OpenRouter endpoints fetch failed for %s", model_id, exc_info=True)
+                return False
+            options = self._routing_options(endpoints)
+            if len(options) <= 1:  # only Auto — nothing worth pinning
+                return False
+            self._routing_choices = {value: routing for value, _, _, routing in options}
+            self._pending_routing_model = model_id
+            self.clear_items()
+            # First row is a placeholder-style entry (user request): the collapsed
+            # select shows the Select's own placeholder text, and this row simply
+            # re-renders the step when clicked. Real choices start at "auto".
+            # NOTE: Discord string-select options cannot be truly disabled; this
+            # row is a no-op, not a disabled item.
+            menu_options = [
+                discord.SelectOption(
+                    label=_truncate_discord_component_text(
+                        _t_discord("platform.discord.picker.routing_menu_placeholder", _DISCORD_SELECT_FIELD_LIMIT),
+                        _DISCORD_SELECT_FIELD_LIMIT),
+                    value=_ROUTING_MENU_PLACEHOLDER,
+                )
+            ]
+            menu_options.extend(
+                discord.SelectOption(
+                    label=_truncate_discord_component_text(label, _DISCORD_SELECT_FIELD_LIMIT),
+                    value=value,
+                    description=_truncate_discord_component_text(desc, _DISCORD_SELECT_FIELD_LIMIT) if desc else None,
+                    # No `default` here: a default=True option is pre-selected, and
+                    # Discord skips the interaction when the selection doesn't
+                    # change — Auto was literally un-clickable with it set.
+                )
+                for value, label, desc, _ in options[: _DISCORD_SELECT_MAX_OPTIONS - 1]
+            )
+            select = discord.ui.Select(
+                placeholder=_t_discord("platform.discord.picker.routing_placeholder", _DISCORD_SELECT_PLACEHOLDER_LIMIT),
+                options=menu_options,
+                custom_id="model_routing_select",
+            )
+            select.callback = self._on_routing_selected
+            self.add_item(select)
+            self._add_button(_t_discord("platform.discord.picker.back", _DISCORD_BUTTON_LABEL_LIMIT), discord.ButtonStyle.grey, "model_routing_back", self._on_routing_back)
+            self._add_button(_t_discord("platform.discord.picker.cancel", _DISCORD_BUTTON_LABEL_LIMIT), discord.ButtonStyle.red, "model_routing_cancel", self._on_cancel)
+            await self._edit(interaction, _t_discord("platform.discord.picker.routing_select", 4000, model=model_id))
+            return True
+
+        async def _on_routing_selected(self, interaction: discord.Interaction):
+            if not await self._gate(interaction, resolved_msg=None, unauth_msg=_unauthorized()):
+                return
+            value = interaction.data["values"][0]
+            if value == _ROUTING_MENU_PLACEHOLDER:
+                # Placeholder row — not a choice; keep the same step on screen.
+                model_id = self._pending_routing_model or self.current_model
+                await self._edit(interaction, _t_discord("platform.discord.picker.routing_select", 4000, model=model_id))
+                return
+            model_id = self._pending_routing_model or self.current_model
+            routing = self._routing_choices.get(value)
+            await self._switch_selected_model(interaction, model_id, provider_routing=routing)
+
+        async def _on_routing_back(self, interaction: discord.Interaction):
+            if not await self._gate(interaction, resolved_msg=None, unauth_msg=_unauthorized()):
+                return
+            provider = next((p for p in self.providers if p["slug"] == self._selected_provider), None)
+            pname = provider.get("name", self._selected_provider) if provider else self._selected_provider
+            self._build_model_select(self._selected_provider)
+            await self._edit(interaction, _t_discord("platform.discord.picker.select_model", 4000, provider=pname, extra=""))
 
         def _add_button(self, label: str, style, custom_id: str, callback) -> None:
             btn = discord.ui.Button(label=label, style=style, custom_id=custom_id)
@@ -6407,7 +6941,7 @@ def _define_discord_view_classes() -> None:
             plan_line = f"⚠️ {provider['plan_line']}\n" if provider and provider.get("plan_line") else ""
             await self._edit(interaction, plan_line + t("platform.discord.picker.select_model", provider=pname, extra=extra))
 
-        async def _switch_selected_model(self, interaction: discord.Interaction, model_id: str):
+        async def _switch_selected_model(self, interaction: discord.Interaction, model_id: str, provider_routing: Optional[dict] = None):
             if not await self._gate(interaction, resolved_msg=t("platform.discord.picker.already_resolved"), unauth_msg=_unauthorized()):
                 return
             self.resolved = True
@@ -6417,7 +6951,19 @@ def _define_discord_view_classes() -> None:
                 interaction, t("platform.discord.picker.switching", model=model_id),
                 title=t("platform.discord.picker.switching_title"), view=None)
             try:
-                result_text = await self.on_model_selected(str(interaction.channel_id), model_id, self._selected_provider)
+                callback = self.on_model_selected
+                # Newer gateway callbacks accept a 4th ``provider_routing`` arg; 3-arg
+                # callables (older integrations, tests) keep working unchanged.
+                try:
+                    sig = inspect.signature(callback)
+                    accepts_routing = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values()) or (
+                        "provider_routing" in sig.parameters)
+                except (TypeError, ValueError):
+                    accepts_routing = True
+                if accepts_routing:
+                    result_text = await callback(str(interaction.channel_id), model_id, self._selected_provider, provider_routing)
+                else:
+                    result_text = await callback(str(interaction.channel_id), model_id, self._selected_provider)
             except Exception as exc:
                 result_text = t("platform.discord.picker.switch_error", error=str(exc))
             await interaction.edit_original_response(
@@ -6434,6 +6980,8 @@ def _define_discord_view_classes() -> None:
                 self._build_expensive_confirm(model_id)
                 await self._edit(interaction, warning.message, title=f"⚠ {warning.title}", color=discord.Color.red())
                 return
+            if await self._maybe_show_routing_step(interaction, model_id):
+                return
             await self._switch_selected_model(interaction, model_id)
 
         async def _on_expensive_confirm(self, interaction: discord.Interaction):
@@ -6441,6 +6989,8 @@ def _define_discord_view_classes() -> None:
                 return
             if not self._pending_expensive_model:
                 await interaction.response.send_message(t("platform.discord.picker.expired_toast"), ephemeral=True)
+                return
+            if await self._maybe_show_routing_step(interaction, self._pending_expensive_model):
                 return
             await self._switch_selected_model(interaction, self._pending_expensive_model)
 

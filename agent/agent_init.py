@@ -50,6 +50,8 @@ from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
 from utils import base_url_host_matches, is_truthy_value
 
+_PASSTHROUGH_PARAMS = (*_PASSTHROUGH_PARAMS, "provider_allow_fallbacks", "provider_quantizations")
+
 # Same logger name as run_agent so caplog/patches on "run_agent" see our records.
 logger = logging.getLogger("run_agent")
 
@@ -1016,7 +1018,8 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent.disabled_toolsets = disabled_toolsets  # so the tool_search bridge and delegate children drop them too
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, model_tools.get_tool_definitions(
-        enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
+        enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode,
+        platform=getattr(agent, "platform", None)) or [])
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
@@ -1212,6 +1215,10 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
 
     from agent.memory_manager_tools import inject_memory_provider_tools
     inject_memory_provider_tools(agent)
+    _apply_bridge_extras(agent)
+
+
+from agent.tool_bridge_extras import apply_bridge_extras as _apply_bridge_extras  # noqa: E402
 
 
 def _apply_agent_section(agent, _agent_cfg):
@@ -1359,8 +1366,9 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     # Plain int()/float() coercions raise on garbage; evaluated up front, in config order.
     target_ratio = float(cfg.get("target_ratio", 0.20))
     protect_last = int(cfg.get("protect_last_n", 20))
-    # max_attempts: retry rounds before "max compression attempts reached"; some sessions
-    # need >3 (incompressible tool schemas). Default 3, floor 1, cap 10.
+    # max_attempts: compression passes allowed per tool round (budget resets after each tool
+    # call) before "max compression attempts reached"; some sessions need >3 (incompressible
+    # tool schemas). Default 3, floor 1, cap 10.
     max_attempts = _parse_config_int(cfg.get("max_attempts", 3), 3)
     if max_attempts < 1:
         max_attempts = 3
@@ -1987,6 +1995,7 @@ def _inject_context_engine_tools(agent):
             agent.tools.append({"type": "function", "function": _schema})
             for _names in (agent.valid_tool_names, agent._context_engine_tool_names, _existing_tool_names):
                 _names.add(_tname)
+        _apply_bridge_extras(agent)
 
     if agent.context_compressor:
         try:
@@ -2039,6 +2048,7 @@ _USAGE_STATE: dict[str, Any] = {
 }
 
 
+
 def init_agent(
     agent, base_url: str | None = None, api_key: str | None = None, provider: str | None = None, api_mode: str | None = None,
     acp_command: str | None = None, acp_args: list[str] | None = None, command: str | None = None,
@@ -2049,7 +2059,8 @@ def init_agent(
     log_prefix_chars: int = 100, log_prefix: str = "", providers_allowed: list[str] | None = None,
     providers_ignored: list[str] | None = None, providers_order: list[str] | None = None,
     provider_sort: str | None = None, provider_require_parameters: bool = False,
-    provider_data_collection: str | None = None, openrouter_min_coding_score: Optional[float] = None,
+    provider_data_collection: str | None = None, provider_allow_fallbacks: bool | None = None,
+    provider_quantizations: list[str] | None = None, openrouter_min_coding_score: Optional[float] = None,
     session_id: str | None = None, tool_progress_callback: Callable[..., Any] | None = None,
     tool_start_callback: Callable[..., Any] | None = None, tool_complete_callback: Callable[..., Any] | None = None,
     thinking_callback: Callable[..., Any] | None = None, reasoning_callback: Callable[..., Any] | None = None,

@@ -71,6 +71,9 @@ def _validation_error(message: str, *, path: str, constraint: str, parameters: A
         hint="Retry tool_call with 'arguments' matching the parameters schema above.")
 
 
+from tools.tool_search_session import session_extra_schema
+
+
 def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str]:
     """Validate ``tool_call`` arguments against the deferred tool's schema. Models invoke
     deferred tools "blind" (schema unseen) and omit required args; without this, the opaque
@@ -86,7 +89,7 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
         from tools.registry import registry as _registry
         # The schema tool_describe served, dynamic overrides included (ElevenLabs drops `text`).
         served = _registry.get_definitions({name}, quiet=True)
-        schema = served[0] if served else _registry.get_schema(name)
+        schema = session_extra_schema(name) or (served[0] if served else _registry.get_schema(name))
         if not isinstance(schema, dict):
             return None
         fn = schema.get("function") if schema.get("type") == "function" else schema

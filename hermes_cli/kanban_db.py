@@ -288,6 +288,23 @@ DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
 # #31752, so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
 DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 
+# Positive-evidence liveness gate for the reclaim paths. A heartbeat gap is not proof
+# of a wedged worker while this host's model server is still generating for it: one
+# tool-free LLM call on a slow local model outlasts the gap and the auto-heartbeat
+# bridge may not land at all. ``llm_processing_veto`` returns True only when the router
+# answers that a loaded model has a processing slot; an absent or unreachable local
+# server returns False, so cloud-provider installs keep the heartbeat-only rule.
+def _llm_processing_veto() -> bool:
+    """Whether the local model server is currently processing (see kanban_liveness)."""
+    try:
+        from hermes_cli.kanban_liveness import llm_processing_veto
+
+        return llm_processing_veto()
+    except Exception:
+        return False
+
+
+
 # Grace when a host-local worker survived termination (e.g. parked in D state
 # under memory.high, SIGKILL pending): releasing now would spawn a duplicate.
 RECLAIM_DEFER_GRACE_SECONDS = 120
@@ -2327,9 +2344,10 @@ def release_stale_claims(
 
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
-    heartbeat) — unless ``last_heartbeat_at`` is older than
-    ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (wedged; ``_touch_activity``
-    keeps any genuinely active worker fresh). Safe to call often.
+    heartbeat) — only when ``last_heartbeat_at`` is recent. A missing or stale
+    heartbeat is evidence of no observable progress and is reclaimed even if
+    the PID is alive; ``_touch_activity`` keeps genuinely active workers fresh.
+    Safe to call often.
 
     Reclaiming a live worker mid-flight produces the spawn- then-immediately-reclaim loop seen on slow
     models that spend longer than ``DEFAULT_CLAIM_TTL_SECONDS`` inside a single tool-free LLM call (#23025):
@@ -2359,14 +2377,28 @@ def release_stale_claims(
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
-        # Backstop: a heartbeat older than the max-stale threshold means no
-        # observable progress — reclaim even if the PID is alive (logic loop).
-        heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        # Backstop: no heartbeat, or one older than the max-stale threshold, means no
+        # observable progress.  A live PID alone is not liveness evidence: treating
+        # NULL as fresh allowed a silent worker to extend an already-expired claim
+        # forever.  Upstream also added worker_started_at so a recycled PID is not
+        # mistaken for the original worker.
+        heartbeat_stale = (
+            hb is None
+            or (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        )
         started_at = _row_get(row, "worker_started_at")
         if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
                 and not heartbeat_stale):
             _extend_live_stale_claim(conn, row, now)
             continue
+        # Stale heartbeat, live worker. Silence cannot separate a wedged loop from one
+        # long tool-free LLM call, so corroborate with the model server before killing:
+        # a processing router means the worker is still being served and its stage would
+        # be thrown away for nothing. See hermes_cli/kanban_liveness.py.
+        if host_local and heartbeat_stale and _llm_processing_veto():
+            if row["worker_pid"] and _worker_alive(row["worker_pid"], started_at):
+                _extend_live_stale_claim(conn, row, now, reason="llm_processing")
+                continue
 
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
@@ -2429,6 +2461,49 @@ def release_stale_claims(
     return reclaimed
 
 
+def _extend_claim_for_activity(
+    conn: sqlite3.Connection,
+    task_id: str,
+    claim_lock: str,
+    now: int,
+    *,
+    reason: str,
+    heartbeat_age: Optional[int] = None,
+    worker_pid: Optional[int] = None,
+) -> bool:
+    """Push a running claim's TTL forward because activity evidence says the worker lives.
+
+    Unlike ``_extend_live_stale_claim`` this does not require the claim to have already
+    expired: the dispatcher's stale sweep can reach a run past its runtime bound while
+    the claim still has TTL left, and holding that claim is what stops a duplicate spawn
+    beside a worker that is still being served. CAS on the claim lock; ``False`` when a
+    concurrent reclaimer already won.
+    """
+    new_expires = now + _resolve_claim_ttl_seconds()
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
+            (new_expires, task_id, claim_lock),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _extend_run_claim(conn, task_id, new_expires)
+        _append_event(
+            conn, task_id, "claim_extended",
+            {
+                "reason": reason,
+                "worker_pid": worker_pid,
+                "claim_lock": claim_lock,
+                "claim_expires_now": new_expires,
+                "heartbeat_age_seconds": heartbeat_age,
+                "now": now,
+            },
+            run_id=run_id,
+        )
+    return True
+
+
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
 ) -> Optional[int]:
@@ -2442,10 +2517,14 @@ def _record_reclaim(
     return run_id
 
 
-def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
+def _extend_live_stale_claim(
+    conn: sqlite3.Connection, row: sqlite3.Row, now: int, *, reason: str = "pid_alive",
+) -> None:
     """TTL-expired claim whose host-local worker is alive: extend instead of
     reclaiming (``claim_extended`` event). CAS on the same expired lock so a
-    concurrent reclaimer wins cleanly."""
+    concurrent reclaimer wins cleanly. ``reason`` records why the extension won:
+    ``pid_alive`` (fresh heartbeat) or ``llm_processing`` (the model server corroborated
+    a heartbeat the board had already given up on)."""
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
         cur = conn.execute(
@@ -2461,7 +2540,7 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
         _append_event(
             conn, row["id"], "claim_extended",
             {
-                "reason": "pid_alive",
+                "reason": reason,
                 "worker_pid": int(row["worker_pid"]),
                 "claim_lock": row["claim_lock"],
                 "claim_expires_was": _to_epoch(row["claim_expires"]),
