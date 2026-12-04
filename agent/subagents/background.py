@@ -48,6 +48,11 @@ _records: dict[str, dict[str, Any]] = {}
 _refused: dict[Any, frozenset] = {}
 _refused_by: dict[tuple, set] = {}
 _FENCED_FIELDS = ("session_key", "parent_session_id")
+# session_key -> delegation IDs whose owner ran an explicit /stop: their completions still
+# arrive (status=interrupted) but must not wake the stopped session with a new turn.
+# Marked in gateway/run_agent_cache._interrupt_and_clear_session, cleared on the session's
+# next user turn (gateway/run_turn._run_agent_inner).
+_stop_interrupted: dict[str, set[str]] = {}
 
 _DEFAULT_MAX_ASYNC_CHILDREN = 3
 # Completed records retained (in memory and in the ledger) for status queries.
@@ -1363,6 +1368,44 @@ def interrupt_for_session(
         targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
 
 
+def mark_interrupted_by_stop(session_key: str, deleg_ids) -> None:
+    """Track delegation IDs interrupted by an explicit ``/stop`` for ONE session.
+
+    Their completions (status=interrupted, partial output) still flow through the normal
+    finalize path; the gateway watcher uses this set to suppress the wake messages that
+    would otherwise start a new turn right after the person stopped the session
+    (``gateway/run_notifications._async_delegation_watcher``). Cleared on the session's
+    next user turn (``clear_interrupted_by_stop``) so stale tracking never affects
+    future delegations."""
+    ids = {str(d) for d in deleg_ids if d}
+    if not session_key or not ids:
+        return
+    with _records_lock:
+        _stop_interrupted.setdefault(session_key, set()).update(ids)
+
+
+def clear_interrupted_by_stop(session_key: str) -> None:
+    """Forget ``session_key``'s ``/stop`` interruption tracking (a new user turn arrived)."""
+    with _records_lock:
+        _stop_interrupted.pop(session_key, None)
+
+
+def is_stop_interrupted_completion(evt: dict[str, Any]) -> bool:
+    """Whether this completion event belongs to a delegation an explicit ``/stop`` interrupted.
+
+    Delegation IDs are globally unique, so the match ignores the event's session routing:
+    any tracked session's set counts. Non-consuming by design — the suppression window ends
+    only at the next user turn (``clear_interrupted_by_stop``), and a requeued/replayed copy
+    of the same event must stay suppressed for the whole window."""
+    if not isinstance(evt, dict) or evt.get("type") != "async_delegation":
+        return False
+    deleg_id = str(evt.get("delegation_id") or "")
+    if not deleg_id:
+        return False
+    with _records_lock:
+        return any(deleg_id in ids for ids in _stop_interrupted.values())
+
+
 def refuse_for_session(token: Any, *, session_key: str = "", parent_session_ids=()) -> None:
     """Refuse new dispatches for ONE closing session (any selector matches) until ``allow_for_session``.
     Set before ``interrupt_for_session``: a dispatch registered first is interrupted, a later one refused."""
@@ -1413,6 +1456,7 @@ def _reset_for_tests() -> None:
         _records.clear()
         _refused.clear()
         _refused_by.clear()
+        _stop_interrupted.clear()
     with _orphan_lock:
         _offered.clear()
         _startup_replayed.clear()

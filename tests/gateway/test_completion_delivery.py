@@ -18,6 +18,7 @@ import pytest
 from gateway import run_notifications
 from gateway.config import Platform
 from gateway.run import GatewayRunner
+from agent.subagents import background as async_delegation
 from tests.module_clock import install_module_clock
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
@@ -144,6 +145,64 @@ def test_unroutable_async_event_remains_retryable(
 
     adapter.handle_message.assert_not_awaited()
     assert not isolated.empty()
+
+
+def test_stop_interrupted_completion_never_wakes_and_row_is_dropped(
+    monkeypatch, isolated_registry,
+):
+    """A delegation interrupted by /stop settles terminally instead of waking the session.
+
+    The completion is consumed from the queue (never requeued), the adapter is never
+    called, and the durable row drops so a restart cannot replay the wake.
+    """
+    from tools import async_delegation
+
+    isolated = queue.Queue()
+    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    event = _async_event("deleg_stop_suppressed")
+    _persist_pending_completion(event)
+    isolated.put(dict(event))
+    async_delegation.mark_interrupted_by_stop(event["session_key"], ["deleg_stop_suppressed"])
+
+    adapter = SimpleNamespace(handle_message=AdmittingHandler())
+    runner = _runner(adapter)
+    _stop_after_sleeps(monkeypatch, runner, count=2)
+
+    try:
+        asyncio.run(runner._async_delegation_watcher(interval=0))
+    finally:
+        async_delegation.clear_interrupted_by_stop(event["session_key"])
+
+    adapter.handle_message.assert_not_awaited()
+    assert isolated.empty()
+    row = async_delegation.get_durable_delegation("deleg_stop_suppressed")
+    assert row is not None
+    assert row["delivery_state"] == "dropped"
+
+
+def test_unmarked_completion_still_wakes_after_a_neighbouring_stop(
+    monkeypatch, isolated_registry,
+):
+    """Suppression is per delegation id: an unrelated completion keeps waking."""
+    from tools import async_delegation
+
+    isolated = queue.Queue()
+    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    kept = _async_event("deleg_not_stopped")
+    isolated.put(dict(kept))
+    async_delegation.mark_interrupted_by_stop(kept["session_key"], ["deleg_someone_else"])
+
+    adapter = SimpleNamespace(handle_message=AdmittingHandler())
+    runner = _runner(adapter)
+    _stop_after_sleeps(monkeypatch, runner, count=2)
+
+    try:
+        asyncio.run(runner._async_delegation_watcher(interval=0))
+    finally:
+        async_delegation.clear_interrupted_by_stop(kept["session_key"])
+
+    adapter.handle_message.assert_awaited_once()
+    assert isolated.empty()
 
 
 def test_concurrent_claims_share_the_same_narrow_delivery_seam():

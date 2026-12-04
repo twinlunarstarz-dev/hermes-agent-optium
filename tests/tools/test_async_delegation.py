@@ -244,6 +244,46 @@ def test_interrupt_all_signals_running_children():
     assert evt["status"] == "interrupted"
 
 
+def test_stop_interrupted_tracking_marks_clears_and_matches_by_delegation_id():
+    """``/stop`` tracking suppresses exactly the interrupted delegations' completions.
+
+    A tracked completion matches regardless of session routing (delegation ids are
+    unique); clearing the session's tracking on the next user turn stops suppressing;
+    other sessions' tracking is untouched.
+    """
+    ad.mark_interrupted_by_stop("agent:main:telegram:dm:1", ["d_stop_a", "d_stop_b"])
+    ad.mark_interrupted_by_stop("agent:main:telegram:dm:2", ["d_stop_c"])
+
+    tracked = {"type": "async_delegation", "delegation_id": "d_stop_a",
+               "session_key": "agent:main:telegram:dm:1"}
+    assert ad.is_stop_interrupted_completion(tracked)
+    # Same delegation id under a different routed key still matches.
+    assert ad.is_stop_interrupted_completion({**tracked, "session_key": "elsewhere"})
+    assert ad.is_stop_interrupted_completion(
+        {"type": "async_delegation", "delegation_id": "d_stop_c"})
+    # An unrelated delegation, a non-delegation event, and a malformed event do not.
+    assert not ad.is_stop_interrupted_completion(
+        {"type": "async_delegation", "delegation_id": "d_other"})
+    assert not ad.is_stop_interrupted_completion(
+        {"type": "completion", "delegation_id": "d_stop_a"})
+    assert not ad.is_stop_interrupted_completion({"type": "async_delegation"})
+    assert not ad.is_stop_interrupted_completion({})
+
+    ad.clear_interrupted_by_stop("agent:main:telegram:dm:1")
+    assert not ad.is_stop_interrupted_completion(tracked)
+    # The other session's tracking survives its neighbour's clear.
+    assert ad.is_stop_interrupted_completion(
+        {"type": "async_delegation", "delegation_id": "d_stop_c"})
+
+
+def test_mark_interrupted_by_stop_ignores_empty_input():
+    ad.mark_interrupted_by_stop("", ["d1"])
+    ad.mark_interrupted_by_stop("sess", [])
+    ad.mark_interrupted_by_stop("sess", ["", None])
+    assert not ad.is_stop_interrupted_completion(
+        {"type": "async_delegation", "delegation_id": "d1"})
+
+
 def _fast_stale_monitor(monkeypatch, *, idle=0.15, in_tool=0.3, grace=0.15):
     """Shrink the stale-monitor cadence so tests run in milliseconds."""
     monkeypatch.setattr(ad, "_STALE_CHECK_INTERVAL", 0.03)

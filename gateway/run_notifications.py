@@ -1111,6 +1111,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         except Exception:
             logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
 
+    def _settle_stop_suppressed_completion(self, evt: dict) -> None:
+        """Claim then terminally drop a ``/stop``-interrupted completion's durable row so a restart
+        cannot replay the wake; the queued copy is discarded (no requeue)."""
+        from agent.subagents.background import claim_event_delivery
+        claim_id = claim_event_delivery(evt, "gateway:stop_suppress")
+        if claim_id:  # "" = non-durable/interim event: no row to settle
+            self._settle_durable_claim("drop", str(evt.get("delegation_id") or ""), claim_id)
+        logger.debug("Suppressed wake from delegation %s interrupted by /stop", evt.get("delegation_id"))
+
     async def _completion_delivery_ready(self, evt: dict) -> bool:
         """Unavailable owners/transports must not spend a durable delivery attempt."""
         from gateway.wake import adapter_supports_push
@@ -1646,7 +1655,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         consumer; both must progress without a later foreground turn.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
-        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
+        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S, is_stop_interrupted_completion
         from terminal_backends.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
@@ -1660,14 +1669,22 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 # Process completions remain owned by their per-process watchers.
                 requeue = []
                 async_events = []
+                stop_suppressed = []
                 while not _pr.completion_queue.empty():
                     try:
                         evt = _pr.completion_queue.get_nowait()
                     except Exception:
                         break
-                    (async_events if evt.get("type") == "async_delegation" else requeue).append(evt)
+                    if evt.get("type") != "async_delegation":
+                        requeue.append(evt)
+                    elif is_stop_interrupted_completion(evt):  # /stop-interrupted: never wake; settle row
+                        stop_suppressed.append(evt)
+                    else:
+                        async_events.append(evt)
                 for evt in requeue:
                     _pr.completion_queue.put(evt)
+                for evt in stop_suppressed:
+                    self._settle_stop_suppressed_completion(evt)
                 # A fan-out finishing together yields N completions for one session; group by full route +
                 # parent session so each group becomes ONE consolidated turn.
                 # A same-tick drain often carries several completions for the SAME originating session (a
