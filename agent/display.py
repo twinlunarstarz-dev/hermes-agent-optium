@@ -3,6 +3,7 @@
 Pure display functions with no AIAgent dependency; used for CLI feedback.
 """
 
+import ast
 import logging
 import os
 import re
@@ -1346,4 +1347,121 @@ def get_cute_tool_message(tool_name: str, args: dict, duration: float, result: s
         safe_name = tool_name[:9] if isinstance(tool_name, str) and tool_name else t("display.cute.fallback_tool_name")
         safe_duration = f"{duration:.1f}s" if isinstance(duration, (int, float)) else t("display.cute.fallback_done")
         return t("display.cute.completed", tool=f"{safe_name:9}", duration=safe_duration)
+
+
+# ── execute_code "Tools Used" expansion ─────────────────────────────────────────────
+# A batched execute_code payload fans out into many hermes_tools calls. Platform progress lines
+# list them as one numbered block instead of the opaque ``Running code <first line>`` preview;
+# payloads without sandbox-tool calls return None and keep the plain preview line.
+
+_SANDBOX_TOOL_NAMES = frozenset({
+    "terminal", "read_file", "write_file", "search_files", "patch",
+    "web_search", "web_extract", "json_parse", "shell_quote", "retry",
+})
+
+_TOOLS_USED_MAX_ROWS = 10
+_TOOLS_USED_MAX_ARGS = 3
+_TOOLS_USED_VALUE_CAP = 48
+_TOOLS_USED_BLOCK_CAP = 1400
+
+# Curated emoji per sandbox tool (mirrors the completion-line map), used when neither the
+# active skin nor the tool registry resolves one.
+_TOOLS_USED_EMOJI = {
+    "terminal": "💻", "read_file": "📖", "write_file": "✍️ ", "search_files": "🔎", "patch": "🔧",
+    "web_search": "🔍", "web_extract": "📄", "json_parse": "🧩", "shell_quote": "🧾", "retry": "🔁",
+}
+
+
+def _tools_used_emoji(tool_name: str) -> str:
+    return get_tool_emoji(tool_name, default="") or _TOOLS_USED_EMOJI.get(tool_name, "⚙️")
+
+
+def _sandbox_imports(tree) -> tuple[set[str], dict[str, str]]:
+    """(bare sandbox names the payload imports, {alias: hermes_tools}) for one payload tree."""
+    allowed: set[str] = set()
+    aliases: dict[str, str] = {}
+    star = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "hermes_tools":
+            for alias in node.names:
+                if alias.name == "*":
+                    star = True
+                else:
+                    allowed.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "hermes_tools":
+                    aliases[alias.asname or alias.name] = "hermes_tools"
+    if star:
+        allowed |= _SANDBOX_TOOL_NAMES
+    return allowed & _SANDBOX_TOOL_NAMES, aliases
+
+
+class _SandboxCallCollector(ast.NodeVisitor):
+    """Collects sandbox-tool Call nodes in source order (Name calls plus ``hermes_tools.x(...)``)."""
+
+    def __init__(self, allowed: set[str], aliases: dict[str, str]):
+        self.allowed = allowed
+        self.aliases = aliases
+        self.calls: list[tuple[str, ast.Call]] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in self.allowed:
+            self.calls.append((func.id, node))
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if func.value.id in self.aliases and (func.attr in self.allowed or func.attr in _SANDBOX_TOOL_NAMES):
+                self.calls.append((func.attr, node))
+        self.generic_visit(node)
+
+
+def _tools_used_value(node: ast.expr, source: str) -> str:
+    try:
+        value = ast.literal_eval(node)
+    except Exception:
+        return _tail_trunc(_oneline(ast.get_source_segment(source, node) or "?"), _TOOLS_USED_VALUE_CAP)
+    if isinstance(value, str):
+        return f'"{_tail_trunc(_oneline(value), _TOOLS_USED_VALUE_CAP)}"'
+    return _tail_trunc(_oneline(repr(value)), _TOOLS_USED_VALUE_CAP)
+
+
+def _tools_used_call_args(node: ast.Call, source: str) -> str:
+    parts = [_tools_used_value(arg, source) for arg in node.args]
+    parts += [f"{kw.arg}={_tools_used_value(kw.value, source)}" for kw in node.keywords if kw.arg]
+    spread = any(kw.arg is None for kw in node.keywords)
+    if len(parts) > _TOOLS_USED_MAX_ARGS or spread:
+        parts = parts[: max(_TOOLS_USED_MAX_ARGS - 1, 0)] + ["…"]
+    return ", ".join(parts)
+
+
+def execute_code_tools_used_block(args: dict | None) -> str | None:
+    """Numbered ``**Tools Used:**`` block for the hermes_tools calls inside an ``execute_code``
+    payload, or None when there are none (callers fall back to the plain preview line)."""
+    code = (args or {}).get("code")
+    if not isinstance(code, str) or not code.strip():
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    allowed, aliases = _sandbox_imports(tree)
+    if not allowed and not aliases:
+        return None
+    collector = _SandboxCallCollector(allowed, aliases)
+    collector.visit(tree)
+    calls = [(name, _tools_used_call_args(node, code)) for name, node in collector.calls]
+    if not calls:
+        return None
+    take = min(len(calls), _TOOLS_USED_MAX_ROWS)
+    while True:
+        lines = [t("display.tools_used.title")]
+        for index, (name, arg_text) in enumerate(calls[:take], 1):
+            lines.append(f"{index}. {_tools_used_emoji(name)} `{name}({arg_text})`")
+        remaining = len(calls) - take
+        if remaining > 0:
+            lines.append(t("display.tools_used.more", count=remaining))
+        block = "\n".join(lines)
+        if remaining <= 0 or take <= 1 or len(block) <= _TOOLS_USED_BLOCK_CAP:
+            return block
+        take -= 1
 

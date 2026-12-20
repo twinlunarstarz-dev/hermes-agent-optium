@@ -3477,6 +3477,11 @@ cli:
     discarded: "Worktree removed and its changes discarded: {path}"
 
 display:
+  # Numbered expansion of the hermes_tools calls inside a batched execute_code payload.
+  tools_used:
+    title: "**Tools Used:**"
+    more: "+{count} more calls"
+
   # Tool verbs, spinner/progress text, completion rows and failure suffixes (agent/display.py).
   # ``verb.<tool>`` is resolved at call time by get_tool_verb(); the connector joins verb + preview.
   verb:

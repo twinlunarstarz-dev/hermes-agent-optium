@@ -367,6 +367,11 @@ class GatewayTurnProgressMixin:
                         else t("gateway.progress.tool_pending", emoji=emoji, tool=tool_name))
             ctx.progress_queue.put(code)
             return None
+        if tool_name == "execute_code":
+            from agent.display import execute_code_tools_used_block
+            tools_block = execute_code_tools_used_block(args)
+            if tools_block:
+                return tools_block
         if code is not None:
             return code
         if not preview:
