@@ -463,6 +463,14 @@ def _preview_clarify(args: dict, max_len: int) -> str | None:
     return _tail_trunc(_oneline(str(first.get("question") or "")), max_len) or None
 
 
+def _preview_ask_expert(args: dict, max_len: int) -> str | None:
+    question = _oneline(str(args.get("question") or ""))
+    if not question:
+        return None
+    detail = str(args.get("detail") or "standard").strip().lower()
+    return _tail_trunc(f"consult ({detail}): {question}", max_len)
+
+
 def _preview_bridge_call(tool_name: str):
     def _build(args: dict, max_len: int) -> str | None:
         labels = bridge_tool_labels(tool_name, args)
@@ -482,6 +490,7 @@ _PREVIEW_BUILDERS = {
     "read_file": _preview_read_file, "memory": _preview_memory, "send_message": _preview_send_message,
     "skill_view": _preview_skill_view, "clarify": _preview_clarify,
     "session_search": lambda args, _m: t("display.preview.session_search_recall", query=_clip(_oneline(args.get("query", "")), 25)),
+    "ask_expert": _preview_ask_expert,
     "tool_call": _preview_bridge_call("tool_call"),
     "tool_search": _preview_bridge_call("tool_search"),
     "tool_describe": _preview_bridge_call("tool_describe"),

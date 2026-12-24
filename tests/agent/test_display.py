@@ -390,3 +390,18 @@ class TestBuildStatusPhrase:
             assert build_status_phrase("terminal", {"command": "ls"}) is None
         finally:
             set_friendly_tool_labels(True)
+
+
+def test_ask_expert_preview_shows_detail_and_question():
+    p = build_tool_preview(
+        "ask_expert",
+        {"question": "WAL or rollback journal?", "context": "c" * 200, "detail": "brief"},
+        max_len=0,
+    )
+    assert p == "consult (brief): WAL or rollback journal?"
+
+
+def test_ask_expert_preview_defaults_detail_and_handles_empty():
+    assert build_tool_preview("ask_expert", {"question": "Which path?", "context": "c"}, max_len=0) \
+        == "consult (standard): Which path?"
+    assert build_tool_preview("ask_expert", {}, max_len=0) is None
