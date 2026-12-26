@@ -327,9 +327,9 @@ def test_search_keeps_only_the_twin_a_colliding_name_reaches(order, caplog):
 def test_search_limit_caps_the_group_across_both_legs_and_counts_total(monkeypatch):
     # Pins an EMPTY local catalog (the fake defs are not registry-backed), independent of
     # the global bridge-only default, which would defer manage_connections and count it.
-    from tools.tool_search import ToolSearchConfig
+    from tools.deferral import ToolSearchConfig
 
-    monkeypatch.setattr("tools.tool_search.load_config_readonly",
+    monkeypatch.setattr("tools.deferral.load_config_readonly",
                         lambda: ToolSearchConfig.from_raw({"enabled": "on", "defer_everything": False}))
 
     def many_hits(queries):

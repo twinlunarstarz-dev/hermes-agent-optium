@@ -8,8 +8,9 @@ import types
 
 import pytest
 
-from tools import tool_search as ts
-from tools import tool_search_validation as tv
+from tools import deferral as ts
+from tools.deferral import validate_deferred_call_args
+import tools.schemas  # registers built-in tools: keep-visible checks must not depend on test order
 from tools.tool_search_session import set_session_extra_defs
 
 
@@ -75,12 +76,12 @@ def test_session_extra_routes_through_resolve_validate_and_scope(bridge_cfg, mon
     monkeypatch.setattr(ts, "load_config_readonly", lambda *a, **k: bridge_cfg)
     set_session_extra_defs([_schema("lcm_probe", required=["query"])])
 
-    name, args, err = ts.resolve_underlying_call({"name": "lcm_probe", "arguments": {"query": "x"}})
+    name, _args, err = ts.resolve_underlying_call({"name": "lcm_probe", "arguments": {"query": "x"}})
     assert name == "lcm_probe" and err is None
 
-    missing = tv.validate_deferred_call_args("lcm_probe", {})
+    missing = validate_deferred_call_args("lcm_probe", {})
     assert missing is not None and "query" in json.dumps(missing)
-    assert tv.validate_deferred_call_args("lcm_probe", {"query": "x"}) is None
+    assert validate_deferred_call_args("lcm_probe", {"query": "x"}) is None
 
     scoped = ts.scoped_deferrable_names([_schema("read_file")])
     assert "lcm_probe" in scoped and "read_file" in scoped
@@ -101,13 +102,13 @@ def test_describe_refuses_keep_visible_name(bridge_cfg):
 
 
 def test_apply_bridge_extras_is_idempotent(bridge_cfg, monkeypatch):
-    import model_tools
+    from tools import deferral, schemas
     from agent import tool_bridge_extras as agent_init
 
     pre = [_schema("read_file"), _schema("terminal"), _schema("execute_code")]
-    monkeypatch.setattr(model_tools, "get_tool_definitions",
+    monkeypatch.setattr(schemas, "get_tool_definitions",
                         lambda **k: list(pre))
-    monkeypatch.setattr(model_tools, "_resolve_active_context_length", lambda: 200_000)
+    monkeypatch.setattr(deferral, "_resolve_active_context_length", lambda: 200_000)
     # apply_bridge_extras resolves the policy through the platform-aware loader.
     monkeypatch.setattr(ts, "load_config", lambda *a, **k: bridge_cfg)
     monkeypatch.setattr(ts, "load_config_for_platform", lambda *a, **k: bridge_cfg)
@@ -139,5 +140,5 @@ def test_skills_index_switch(monkeypatch):
     monkeypatch.setattr(hc, "load_config_readonly", lambda: {"skills": {"index_in_prompt": True}})
     assert system_prompt._skills_index_in_prompt() is True
 
-    monkeypatch.setattr(hc, "load_config_readonly", lambda: {})
+    monkeypatch.setattr(hc, "load_config_readonly", dict)
     assert system_prompt._skills_index_in_prompt() is True
