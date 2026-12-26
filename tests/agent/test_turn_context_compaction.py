@@ -2,11 +2,12 @@
 from ``build_turn_context``)."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from agent.turn_context_compaction import (
     CompactionOutcome,
     _codex_native_auto_compaction,
+    idle_compaction_admission,
     run_turn_start_compaction,
 )
 
@@ -48,3 +49,33 @@ def test_disabled_compression_rearms_overflow_warn_when_under_window():
     agent._clear_context_overflow_warn.assert_called_once()
     assert agent._turn_received_provider_response is False
     assert agent._turn_preflight_display_snapshot is None
+
+
+def test_idle_admission_reads_summary_target_ratio_tolerantly():
+    """Regression: ``summary_target_ratio`` is a built-in ``ContextCompressor`` knob that
+    the ``ContextEngine`` contract never declared, so a plugin engine (``lcm``) carries no
+    such attribute. Reading it unguarded raised ``AttributeError`` out of
+    ``build_turn_context``, which the gateway surfaces as "Something went wrong and I
+    couldn't finish this reply" on every idle resume — and again from the background
+    cache-expiry pass (``gateway.run_watchers_idle.idle_admitted``)."""
+
+    def _admit(compressor):
+        agent = SimpleNamespace(
+            context_compressor=compressor, compression_enabled=True,
+            compression_idle_compact_after_seconds=1_600, session_id="s1",
+        )
+        with patch("agent.turn_context._preflight_request_tokens", return_value=100_000):
+            return idle_compaction_admission(
+                agent, [{"role": "user", "content": "hi"}], "sys", 3_600.0
+            )
+
+    # No ratio at all (a plugin engine): the built-in default keeps the anti-thrash floor real.
+    admitted = _admit(SimpleNamespace(threshold_tokens=1_000, context_length=8_000))
+    assert admitted is not None
+    assert admitted.tokens == 100_000
+    assert 0 < admitted.floor_tokens < admitted.tokens
+
+    # An engine that does declare its own ratio still wins over the fallback.
+    admitted = _admit(SimpleNamespace(threshold_tokens=1_000, summary_target_ratio=0.5))
+    assert admitted is not None
+    assert admitted.floor_tokens == 500

@@ -22,6 +22,10 @@ from agent.conversation_compression import (
 
 logger = logging.getLogger("agent.turn_context")
 
+# Post-compaction target for engines that do not expose ``summary_target_ratio``; mirrors
+# the built-in ``ContextCompressor`` default (``compression.target_ratio``).
+DEFAULT_SUMMARY_TARGET_RATIO = 0.20
+
 
 @dataclass
 class CompactionOutcome:
@@ -193,7 +197,18 @@ def idle_compaction_admission(
     # overstates the wire, so reuse the preflight estimator.
     tokens = _tc._preflight_request_tokens(agent, messages, system_prompt)
     # Don't summarise a thread already below the post-compression target size.
-    floor = int(_compressor.threshold_tokens * _compressor.summary_target_ratio)
+    # ``summary_target_ratio`` is a built-in ``ContextCompressor`` knob that the
+    # ``ContextEngine`` contract does not declare, so a plugin engine (lcm) has no such
+    # attribute. Reading it unguarded aborted the whole turn — the gateway answers every
+    # idle resume with "Something went wrong and I couldn't finish this reply", and the
+    # background cache-expiry pass logged the same AttributeError. Fall back to the
+    # built-in default (``ContextCompressor(summary_target_ratio=0.20)``) rather than to
+    # 0: a zero floor admits every idle resume and runs a full engine pass in front of
+    # the user's first message. Same tolerance as prompt_cache_lifecycle/edge.py::_grew_enough.
+    _ratio = getattr(_compressor, "summary_target_ratio", None)
+    if not isinstance(_ratio, (int, float)) or isinstance(_ratio, bool):
+        _ratio = DEFAULT_SUMMARY_TARGET_RATIO
+    floor = int(_compressor.threshold_tokens * _ratio)
     cooldown = getattr(_compressor, "get_active_compression_failure_cooldown", lambda: None)()
     # What the previous pass actually produced — the honest floor versus the theoretical
     # ``floor``. Type pin: compressor doubles expose truthy non-ints here; only a real
